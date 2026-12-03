@@ -5,6 +5,22 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 并且本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 功能改进
+- 🔧 天气预警迁移至 `/weatheralert/v1/current/{latitude}/{longitude}`
+- 🔧 城市天气与格点天气迁移至 `/weather/v1/current|daily|hourly`
+  - 每日预报支持 1-10 天，逐小时预报支持 1-240 小时
+  - 统一返回当地时间（`localTime=true`）
+- 🔧 空气质量监测站接口保留 `/airquality/v1/station/{locationId}`
+  - 官方文档写作复数 `stations`，但线上复数路径返回 404，单数路径正常
+- 🔧 空气质量小时/每日预报移除无效的 `hours`、`days` 参数（官方固定 24 小时 / 3 天）
+- 🔧 GeoAPI 参数对齐官方文档
+  - 热门城市改用 `range`（ISO 国家代码）和 `number`（1-20）
+  - POI 搜索改用 `location`、`type`、`city`、`number`
+  - POI 范围搜索改用 `radius`、`number`
+- ⚠️ `/v7/historical/air` 已弃用且无替代，工具调用时输出警告
+
 ## [1.2.0] - 2026-09-25
 
 ### 功能改进

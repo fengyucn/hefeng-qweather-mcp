@@ -1,6 +1,6 @@
 """
 Author: yeisme
-Version: 0.3.3
+Version: 1.2.0
 License: MIT
 """
 
@@ -169,16 +169,81 @@ def _get_city_location(city: str, location: bool = False) -> Optional[str]:
         return None
 
 
+def _coords_from_location(
+    location: Optional[str], city: Optional[str]
+) -> Optional[tuple[str, str]]:
+    """将 LocationID、“经度,纬度”或城市名解析为 (纬度, 经度)。"""
+    value = location.strip() if isinstance(location, str) and location.strip() else None
+
+    if value and "," in value:
+        try:
+            lon_str, lat_str = [part.strip() for part in value.split(",", 1)]
+            lon, lat = float(lon_str), float(lat_str)
+        except ValueError:
+            logger.error(f"无法解析坐标: {value}，期望格式: 经度,纬度")
+            return None
+        if not (-90 <= lat <= 90):
+            logger.error(f"纬度超出有效范围 [-90, 90]: {lat}")
+            return None
+        if not (-180 <= lon <= 180):
+            logger.error(f"经度超出有效范围 [-180, 180]: {lon}")
+            return None
+        return f"{lat:.2f}", f"{lon:.2f}"
+
+    if not value:
+        value = city.strip() if isinstance(city, str) and city.strip() else None
+    if not value:
+        logger.error("必须提供 location 或 city 其中之一")
+        return None
+
+    resolved = _get_city_location(value, location=True)
+    if not resolved:
+        logger.error(f"无法解析位置: {value}")
+        return None
+    lat, lon = resolved.split(",")
+    return lat, lon
+
+
+def _forecast_days(value: Any) -> Optional[int]:
+    """解析日预报天数，兼容 "3d" 与 3，范围 1-10。"""
+    text = str(value).strip().lower()
+    if text.endswith("d"):
+        text = text[:-1]
+    if not text.isdigit():
+        logger.error(f"无效的 days 参数: {value}，应为 1-10 的整数或如 '3d'")
+        return None
+    days = int(text)
+    if not 1 <= days <= 10:
+        logger.error(f"days 超出范围: {days}，官方支持 1-10 天")
+        return None
+    return days
+
+
+def _forecast_hours(value: Any) -> Optional[int]:
+    """解析小时预报数，兼容 "24h" 与 24，范围 1-240。"""
+    text = str(value).strip().lower()
+    if text.endswith("h"):
+        text = text[:-1]
+    if not text.isdigit():
+        logger.error(f"无效的 hours 参数: {value}，应为 1-240 的整数或如 '24h'")
+        return None
+    hours = int(text)
+    if not 1 <= hours <= 240:
+        logger.error(f"hours 超出范围: {hours}，官方支持 1-240 小时")
+        return None
+    return hours
+
+
 @mcp.tool()
 def get_weather(city: str, days: str = "3d") -> Optional[Dict[str, Any]]:
     """
-    获取指定城市的天气预报
+    获取指定城市的每日天气预报（/weather/v1/daily）
 
     提供详细的天气信息，包括温度、湿度、风力、降水等数据
 
     Args:
         city: 城市名称，支持中英文，如 '北京'、'上海'、'Beijing' 等
-        days: 预报天数，支持 "3d"(默认)、"7d"、"10d"、"15d"、"30d"
+        days: 预报天数，支持 1-10 天，如 "3d"(默认)、"7d"、"10d"
 
     Returns:
         包含指定天数天气预报的JSON数据，如果查询失败则返回None
@@ -189,22 +254,20 @@ def get_weather(city: str, days: str = "3d") -> Optional[Dict[str, Any]]:
 
     city = city.strip()
 
-    # 验证days参数
-    valid_days = ["3d", "7d", "10d", "15d", "30d"]
-    if days not in valid_days:
-        logger.error(f"无效的预报天数参数: {days}，支持的值: {', '.join(valid_days)}")
+    days_value = _forecast_days(days)
+    if days_value is None:
         return None
 
-    # 获取城市LocationID
-    location_id = _get_city_location(city)
-    if not location_id:
-        logger.error(f"无法获取城市 '{city}' 的位置信息")
+    coords = _coords_from_location(None, city)
+    if not coords:
         return None
+    lat, lon = coords
 
-    url = f"https://{api_host}/v7/weather/{days}?location={location_id}"
+    url = f"https://{api_host}/weather/v1/daily/{lat}/{lon}"
+    params = {"days": days_value, "lang": "zh", "localTime": "true"}
 
     try:
-        response = httpx.get(url=url, headers=auth_header)
+        response = httpx.get(url=url, headers=auth_header, params=params)
 
         if response.status_code != 200:
             logger.error(
@@ -227,7 +290,7 @@ def get_weather(city: str, days: str = "3d") -> Optional[Dict[str, Any]]:
 @mcp.tool()
 def get_warning(city: str) -> Optional[Dict[str, Any]]:
     """
-    获取指定城市的当前气象预警信息
+    获取指定城市的当前生效天气预警（/weatheralert/v1/current）
 
     提供官方发布的各类气象灾害预警，包括台风、暴雨、高温、寒潮等预警信息
 
@@ -235,22 +298,19 @@ def get_warning(city: str) -> Optional[Dict[str, Any]]:
         city: 城市名称，支持中英文，如 '北京'、'上海'、'Beijing' 等
 
     Returns:
-        包含当前气象预警信息的JSON数据，如果查询失败则返回None
+        包含当前生效预警列表（alerts）的JSON数据，如果查询失败则返回None
 
     Examples:
         >>> get_warning("北京")
         {
-            "code": "200",
-            "updateTime": "2023-07-20T14:30+08:00",
-            "warning": [
+            "metadata": {"tag": "...", "zeroResult": false, "attributions": [...]},
+            "alerts": [
                 {
                     "id": "202307201430001",
-                    "sender": "北京市气象台",
-                    "title": "北京市气象台发布高温黄色预警",
-                    "status": "active",
-                    "level": "Yellow",
-                    "type": "11B17",
-                    "typeName": "高温",
+                    "senderName": "北京市气象台",
+                    "headline": "北京市气象台发布高温黄色预警",
+                    "severity": "minor",
+                    "eventType": {"name": "高温", "code": "1006"},
                     ...
                 }
             ]
@@ -261,18 +321,17 @@ def get_warning(city: str) -> Optional[Dict[str, Any]]:
         return None
 
     city = city.strip()
-    lang = "zh"  # 使用中文语言
 
-    # 获取城市LocationID
-    location_id = _get_city_location(city)
-    if not location_id:
-        logger.error(f"无法获取城市 '{city}' 的位置信息")
+    coords = _coords_from_location(None, city)
+    if not coords:
         return None
+    lat, lon = coords
 
-    url = f"https://{api_host}/v7/warning/now?location={location_id}&lang={lang}"
+    url = f"https://{api_host}/weatheralert/v1/current/{lat}/{lon}"
+    params = {"lang": "zh"}
 
     try:
-        response = httpx.get(url, headers=auth_header)
+        response = httpx.get(url, headers=auth_header, params=params)
 
         if response.status_code != 200:
             logger.error(
@@ -420,6 +479,9 @@ def get_air_quality_history(
     """
     获取最近 N 天（最多10天，不包含今天）的空气质量历史再分析数据
 
+    注意：官方已将 /v7/historical/air 标记为弃用，且未提供替代接口，
+    该工具可能随时停止返回数据。
+
     Args:
         city: 城市名称，支持中英文，如 '北京'、'上海'、'Beijing' 等
         days: 要获取的天数，必须在 1 到 10 之间（默认 10）
@@ -435,6 +497,8 @@ def get_air_quality_history(
     if not isinstance(days, int) or days < 1 or days > 10:
         logger.error("参数 days 必须为整数，且范围为 1 到 10")
         return None
+
+    logger.warning("get_air_quality_history 调用的 /v7/historical/air 已被官方弃用且无替代")
 
     city = city.strip()
 
@@ -597,50 +661,32 @@ def get_hourly_weather(
     location: Optional[str] = None,
     city: Optional[str] = None,
     lang: str = "zh",
-    unit: str = "m",
 ) -> Optional[Dict[str, Any]]:
     """
-    获取指定地点未来 24-168 小时的逐小时天气预报
+    获取指定地点未来 1-240 小时的逐小时天气预报（/weather/v1/hourly）
 
-    支持三种时长：24h、72h、168h可通过 LocationID 或 "lon,lat" 坐标，或传入城市名（自动解析 LocationID）
+    可通过 LocationID、"lon,lat" 坐标或城市名查询
 
     Args:
-        hours: 预报小时数，支持 "24h"、"72h"、"168h"，默认 "24h"
+        hours: 预报小时数，支持 1-240，如 "24h"（默认）、"72h"、"168h"、"240h"
         location: 位置标识，支持 LocationID 或 "经度,纬度"（小数点后最多两位）
-        city: 城市名称（当未提供 location 时使用此参数自动解析 LocationID）
+        city: 城市名称（当未提供 location 时使用此参数自动解析）
         lang: 多语言代码，默认 "zh"
-        unit: 单位，"m" 公制（默认）或 "i" 英制
 
     Returns:
         包含逐小时天气预报的 JSON 数据，如果失败返回 None
     """
-    # 校验 hours 参数
-    valid_hours = {"24h", "72h", "168h"}
-    if hours not in valid_hours:
-        logger.error(
-            f"无效的 hours 参数: {hours}，支持的值: {', '.join(sorted(valid_hours))}"
-        )
+    hours_value = _forecast_hours(hours)
+    if hours_value is None:
         return None
 
-    # 校验 unit 参数
-    if unit not in {"m", "i"}:
-        logger.error(f"无效的单位参数 unit: {unit}，支持的值: m, i")
+    coords = _coords_from_location(location, city)
+    if not coords:
         return None
+    lat, lon = coords
 
-    # 准备 location 值
-    loc_value: Optional[str] = location.strip() if isinstance(location, str) else None
-    if not loc_value:
-        if not city or not city.strip():
-            logger.error("必须提供 location 或 city 其中之一")
-            return None
-        # 通过城市名解析 LocationID
-        loc_value = _get_city_location(city.strip())
-        if not loc_value:
-            logger.error(f"无法获取城市 '{city}' 的位置信息")
-            return None
-
-    url = f"https://{api_host}/v7/weather/{hours}"
-    params = {"location": loc_value, "lang": lang, "unit": unit}
+    url = f"https://{api_host}/weather/v1/hourly/{lat}/{lon}"
+    params = {"hours": hours_value, "lang": lang, "localTime": "true"}
 
     try:
         response = httpx.get(url, headers=auth_header, params=params)
@@ -652,8 +698,8 @@ def get_hourly_weather(
             return None
 
         hourly_data = response.json()
-        who = city or loc_value
-        logger.info(f"成功获取 '{who}' 的逐小时天气预报数据（{hours}）")
+        who = city or location or f"{lat},{lon}"
+        logger.info(f"成功获取 '{who}' 的逐小时天气预报数据（{hours_value}h）")
         return hourly_data
 
     except httpx.RequestError as e:
@@ -669,42 +715,28 @@ def get_weather_now(
     location: Optional[str] = None,
     city: Optional[str] = None,
     lang: str = "zh",
-    unit: str = "m",
 ) -> Optional[Dict[str, Any]]:
     """
-    获取实时（近实时）天气数据（/v7/weather/now）
+    获取实时（近实时）天气数据（/weather/v1/current）
 
     包含实时温度、体感温度、风力风向、相对湿度、大气压强、降水量、能见度、露点温度、云量等
-    注意：实况数据通常较真实时间有 5-20 分钟延迟，请以返回数据中的 obsTime 为准
+    注意：实况数据通常较真实时间有 5-20 分钟延迟，请以返回数据中的 validTime 为准
 
     Args:
         location: 地区 LocationID 或 "经度,纬度"（十进制，最多两位小数）
-        city: 城市名称（当未提供 location 时使用此参数自动解析 LocationID）
+        city: 城市名称（当未提供 location 时使用此参数自动解析）
         lang: 多语言代码，默认 "zh"
-        unit: 单位，"m" 公制（默认）或 "i" 英制
 
     Returns:
         包含实况天气的 JSON 数据，如果失败返回 None
     """
-    # 校验 unit 参数
-    if unit not in {"m", "i"}:
-        logger.error(f"无效的单位参数 unit: {unit}，支持的值: m, i")
+    coords = _coords_from_location(location, city)
+    if not coords:
         return None
+    lat, lon = coords
 
-    # 准备 location 值
-    loc_value: Optional[str] = location.strip() if isinstance(location, str) else None
-    if not loc_value:
-        if not city or not city.strip():
-            logger.error("必须提供 location 或 city 其中之一")
-            return None
-        # 通过城市名解析 LocationID
-        loc_value = _get_city_location(city.strip())
-        if not loc_value:
-            logger.error(f"无法获取城市 '{city}' 的位置信息")
-            return None
-
-    url = f"https://{api_host}/v7/weather/now"
-    params = {"location": loc_value, "lang": lang, "unit": unit}
+    url = f"https://{api_host}/weather/v1/current/{lat}/{lon}"
+    params = {"lang": lang, "localTime": "true"}
 
     try:
         response = httpx.get(url, headers=auth_header, params=params)
@@ -715,7 +747,7 @@ def get_weather_now(
             return None
 
         now_data = response.json()
-        who = city or loc_value
+        who = city or location or f"{lat},{lon}"
         logger.info(f"成功获取 '{who}' 的实况天气数据")
         return now_data
 
@@ -952,404 +984,178 @@ def get_astronomy_sun(
 
 @mcp.tool()
 def get_grid_weather_now(
-    location: str, lang: str = "zh", unit: str = "m"
+    location: str, lang: str = "zh"
 ) -> Optional[Dict[str, Any]]:
     """
-    获取全球指定坐标的格点实时天气数据（高分辨率数值模式）
+    获取全球指定坐标的实时天气数据（/weather/v1/current）
 
-    基于数值预报模型提供3-5公里分辨率的实时天气，适合精确坐标查询。
-    注意：格点天气采用UTC 0时区表示时间，基于数值模型而非观测站数据。
+    该工具与 get_weather_now 使用同一 v1 接口，保留原名称以兼容旧调用。
 
     Args:
         location: 必选，经度,纬度坐标（十进制，最多两位小数），例如 "116.41,39.92"
         lang: 可选，多语言设置，默认中文 "zh"
-        unit: 可选，数据单位，"m" 公制（默认）或 "i" 英制
 
     Returns:
-        包含格点实时天气的 JSON 数据，如果失败返回 None
-
-    Examples:
-        >>> get_grid_weather_now("116.41,39.92")
-        {
-            "code": "200",
-            "updateTime": "2021-12-16T18:25+08:00",
-            "fxLink": "https://www.qweather.com",
-            "now": {
-                "obsTime": "2021-12-16T10:00+00:00",
-                "temp": "-1",
-                "icon": "150",
-                "text": "晴",
-                "wind360": "287",
-                "windDir": "西北风",
-                "windScale": "2",
-                "windSpeed": "10",
-                "humidity": "27",
-                "precip": "0.0",
-                "pressure": "1021",
-                "cloud": "0",
-                "dew": "-17"
-            },
-            "refer": {
-                "sources": ["QWeather"],
-                "license": ["QWeather Developers License"]
-            }
-        }
+        包含实时天气的 JSON 数据，如果失败返回 None
     """
-    # 验证 location 参数格式（必须是经纬度坐标）
-    if not location or not str(location).strip():
-        logger.error("location 参数不能为空，需为经度,纬度坐标（如 116.41,39.92）")
+    coords = _coords_from_location(location, None)
+    if not coords:
         return None
+    lat, lon = coords
 
-    loc_value = str(location).strip()
-
-    # 验证坐标格式
-    if "," not in loc_value:
-        logger.error(
-            f"location 参数格式错误：'{loc_value}'，期望格式：经度,纬度（如 116.41,39.92）"
-        )
-        return None
-
-    try:
-        # 解析并验证经纬度坐标
-        lon_str, lat_str = [s.strip() for s in loc_value.split(",", 1)]
-        lon = float(lon_str)
-        lat = float(lat_str)
-
-        # 验证经纬度范围
-        if not (-180 <= lon <= 180):
-            logger.error(f"经度超出有效范围 [-180, 180]：{lon}")
-            return None
-        if not (-90 <= lat <= 90):
-            logger.error(f"纬度超出有效范围 [-90, 90]：{lat}")
-            return None
-
-        # 格式化坐标为两位小数
-        formatted_loc = f"{lon:.2f},{lat:.2f}"
-        logger.info(f"格式化坐标：{loc_value} → {formatted_loc}")
-
-    except Exception as e:
-        logger.error(f"无法解析坐标参数：{loc_value}，错误：{e}")
-        return None
-
-    # 验证 unit 参数
-    if unit not in {"m", "i"}:
-        logger.error(f"无效的单位参数 unit: {unit}，支持的值: m, i")
-        return None
-
-    url = f"https://{api_host}/v7/grid-weather/now"
-    params = {"location": formatted_loc, "lang": lang, "unit": unit}
+    url = f"https://{api_host}/weather/v1/current/{lat}/{lon}"
+    params = {"lang": lang, "localTime": "true"}
 
     try:
         response = httpx.get(url, headers=auth_header, params=params)
 
         if response.status_code != 200:
             logger.error(
-                f"获取格点实时天气数据失败 - 状态码: {response.status_code}, 响应: {response.text}"
+                f"获取实时天气数据失败 - 状态码: {response.status_code}, 响应: {response.text}"
             )
             return None
 
         grid_weather_data = response.json()
-        logger.info(f"成功获取坐标 {formatted_loc} 的格点实时天气数据")
+        logger.info(f"成功获取坐标 {lat},{lon} 的实时天气数据")
         return grid_weather_data
 
     except httpx.RequestError as e:
-        logger.error(f"请求格点实时天气数据时发生网络错误: {e}")
+        logger.error(f"请求实时天气数据时发生网络错误: {e}")
         return None
     except Exception as e:
-        logger.error(f"获取格点实时天气数据时发生未知错误: {e}")
+        logger.error(f"获取实时天气数据时发生未知错误: {e}")
         return None
 
 
 @mcp.tool()
 def get_grid_weather_daily(
-    location: str, days: str = "3d", lang: str = "zh", unit: str = "m"
+    location: str, days: str = "3d", lang: str = "zh"
 ) -> Optional[Dict[str, Any]]:
     """
-    获取全球指定坐标的格点每日天气预报（高分辨率数值模式）
+    获取全球指定坐标的每日天气预报（/weather/v1/daily）
 
-    基于数值预报模型提供3-5公里分辨率的每日天气预报，支持3天或7天预报。
-    注意：格点天气采用UTC 0时区表示时间，基于数值模型而非观测站数据。
+    该工具与 get_weather 使用同一 v1 接口，保留原名称以兼容旧调用。
 
     Args:
         location: 必选，经度,纬度坐标（十进制，最多两位小数），例如 "116.41,39.92"
-        days: 可选，预报天数，"3d"（3天，默认）或 "7d"（7天）
+        days: 可选，预报天数，支持 1-10 天，如 "3d"（默认）、"7d"
         lang: 可选，多语言设置，默认中文 "zh"
-        unit: 可选，数据单位，"m" 公制（默认）或 "i" 英制
 
     Returns:
-        包含格点每日天气预报的 JSON 数据，如果失败返回 None
-
-    Examples:
-        >>> get_grid_weather_daily("116.41,39.92")
-        {
-            "code": "200",
-            "updateTime": "2021-12-16T18:30+08:00",
-            "fxLink": "https://www.qweather.com",
-            "daily": [
-                {
-                    "fxDate": "2021-12-16",
-                    "tempMax": "2",
-                    "tempMin": "-7",
-                    "iconDay": "104",
-                    "iconNight": "154",
-                    "textDay": "阴",
-                    "textNight": "阴",
-                    "wind360Day": "344",
-                    "windDirDay": "西北风",
-                    "windScaleDay": "4-5",
-                    "windSpeedDay": "9",
-                    "wind360Night": "304",
-                    "windDirNight": "西北风",
-                    "windScaleNight": "4-5",
-                    "windSpeedNight": "6",
-                    "humidity": "36",
-                    "precip": "0.0",
-                    "pressure": "1026"
-                },
-                ...
-            ],
-            "refer": {
-                "sources": ["QWeather"],
-                "license": ["QWeather Developers License"]
-            }
-        }
+        包含每日天气预报的 JSON 数据，如果失败返回 None
     """
-    # 验证 location 参数格式（必须是经纬度坐标）
-    if not location or not str(location).strip():
-        logger.error("location 参数不能为空，需为经度,纬度坐标（如 116.41,39.92）")
+    days_value = _forecast_days(days)
+    if days_value is None:
         return None
 
-    loc_value = str(location).strip()
-
-    # 验证坐标格式
-    if "," not in loc_value:
-        logger.error(
-            f"location 参数格式错误：'{loc_value}'，期望格式：经度,纬度（如 116.41,39.92）"
-        )
+    coords = _coords_from_location(location, None)
+    if not coords:
         return None
+    lat, lon = coords
 
-    try:
-        # 解析并验证经纬度坐标
-        lon_str, lat_str = [s.strip() for s in loc_value.split(",", 1)]
-        lon = float(lon_str)
-        lat = float(lat_str)
-
-        # 验证经纬度范围
-        if not (-180 <= lon <= 180):
-            logger.error(f"经度超出有效范围 [-180, 180]：{lon}")
-            return None
-        if not (-90 <= lat <= 90):
-            logger.error(f"纬度超出有效范围 [-90, 90]：{lat}")
-            return None
-
-        # 格式化坐标为两位小数
-        formatted_loc = f"{lon:.2f},{lat:.2f}"
-        logger.info(f"格式化坐标：{loc_value} → {formatted_loc}")
-
-    except Exception as e:
-        logger.error(f"无法解析坐标参数：{loc_value}，错误：{e}")
-        return None
-
-    # 验证 days 参数
-    valid_days = ["3d", "7d"]
-    if days not in valid_days:
-        logger.error(f"无效的预报天数参数: {days}，支持的值: {', '.join(valid_days)}")
-        return None
-
-    # 验证 unit 参数
-    if unit not in {"m", "i"}:
-        logger.error(f"无效的单位参数 unit: {unit}，支持的值: m, i")
-        return None
-
-    url = f"https://{api_host}/v7/grid-weather/{days}"
-    params = {"location": formatted_loc, "lang": lang, "unit": unit}
+    url = f"https://{api_host}/weather/v1/daily/{lat}/{lon}"
+    params = {"days": days_value, "lang": lang, "localTime": "true"}
 
     try:
         response = httpx.get(url, headers=auth_header, params=params)
 
         if response.status_code != 200:
             logger.error(
-                f"获取格点每日天气预报失败 - 状态码: {response.status_code}, 响应: {response.text}"
+                f"获取每日天气预报失败 - 状态码: {response.status_code}, 响应: {response.text}"
             )
             return None
 
         grid_daily_data = response.json()
-        logger.info(f"成功获取坐标 {formatted_loc} 的格点每日天气预报数据（{days}）")
+        logger.info(f"成功获取坐标 {lat},{lon} 的每日天气预报数据（{days_value}天）")
         return grid_daily_data
 
     except httpx.RequestError as e:
-        logger.error(f"请求格点每日天气预报时发生网络错误: {e}")
+        logger.error(f"请求每日天气预报时发生网络错误: {e}")
         return None
     except Exception as e:
-        logger.error(f"获取格点每日天气预报时发生未知错误: {e}")
+        logger.error(f"获取每日天气预报时发生未知错误: {e}")
         return None
 
 
 @mcp.tool()
 def get_grid_weather_hourly(
-    location: str, hours: str = "24h", lang: str = "zh", unit: str = "m"
+    location: str, hours: str = "24h", lang: str = "zh"
 ) -> Optional[Dict[str, Any]]:
     """
-    获取全球指定坐标的格点逐小时天气预报（高分辨率数值模式）
+    获取全球指定坐标的逐小时天气预报（/weather/v1/hourly）
 
-    基于数值预报模型提供3-5公里分辨率的逐小时天气预报，支持24小时或72小时预报。
-    注意：格点天气采用UTC 0时区表示时间，基于数值模型而非观测站数据。
+    该工具与 get_hourly_weather 使用同一 v1 接口，保留原名称以兼容旧调用。
 
     Args:
         location: 必选，经度,纬度坐标（十进制，最多两位小数），例如 "116.41,39.92"
-        hours: 可选，预报小时数，"24h"（24小时，默认）或 "72h"（72小时）
+        hours: 可选，预报小时数，支持 1-240，如 "24h"（默认）、"72h"、"168h"
         lang: 可选，多语言设置，默认中文 "zh"
-        unit: 可选，数据单位，"m" 公制（默认）或 "i" 英制
 
     Returns:
-        包含格点逐小时天气预报的 JSON 数据，如果失败返回 None
-
-    Examples:
-        >>> get_grid_weather_hourly("116.41,39.92")
-        {
-            "code": "200",
-            "updateTime": "2021-12-16T19:27+08:00",
-            "fxLink": "https://www.qweather.com",
-            "hourly": [
-                {
-                    "fxTime": "2021-12-16T12:00+00:00",
-                    "temp": "-2",
-                    "icon": "150",
-                    "text": "晴",
-                    "wind360": "285",
-                    "windDir": "西北风",
-                    "windScale": "2",
-                    "windSpeed": "8",
-                    "humidity": "30",
-                    "precip": "0.0",
-                    "pressure": "1022",
-                    "cloud": "0",
-                    "dew": "-17"
-                },
-                ...
-            ],
-            "refer": {
-                "sources": ["QWeather"],
-                "license": ["QWeather Developers License"]
-            }
-        }
+        包含逐小时天气预报的 JSON 数据，如果失败返回 None
     """
-    # 验证 location 参数格式（必须是经纬度坐标）
-    if not location or not str(location).strip():
-        logger.error("location 参数不能为空，需为经度,纬度坐标（如 116.41,39.92）")
+    hours_value = _forecast_hours(hours)
+    if hours_value is None:
         return None
 
-    loc_value = str(location).strip()
-
-    # 验证坐标格式
-    if "," not in loc_value:
-        logger.error(
-            f"location 参数格式错误：'{loc_value}'，期望格式：经度,纬度（如 116.41,39.92）"
-        )
+    coords = _coords_from_location(location, None)
+    if not coords:
         return None
+    lat, lon = coords
 
-    try:
-        # 解析并验证经纬度坐标
-        lon_str, lat_str = [s.strip() for s in loc_value.split(",", 1)]
-        lon = float(lon_str)
-        lat = float(lat_str)
-
-        # 验证经纬度范围
-        if not (-180 <= lon <= 180):
-            logger.error(f"经度超出有效范围 [-180, 180]：{lon}")
-            return None
-        if not (-90 <= lat <= 90):
-            logger.error(f"纬度超出有效范围 [-90, 90]：{lat}")
-            return None
-
-        # 格式化坐标为两位小数
-        formatted_loc = f"{lon:.2f},{lat:.2f}"
-        logger.info(f"格式化坐标：{loc_value} → {formatted_loc}")
-
-    except Exception as e:
-        logger.error(f"无法解析坐标参数：{loc_value}，错误：{e}")
-        return None
-
-    # 验证 hours 参数
-    valid_hours = ["24h", "72h"]
-    if hours not in valid_hours:
-        logger.error(
-            f"无效的预报小时数参数: {hours}，支持的值: {', '.join(valid_hours)}"
-        )
-        return None
-
-    # 验证 unit 参数
-    if unit not in {"m", "i"}:
-        logger.error(f"无效的单位参数 unit: {unit}，支持的值: m, i")
-        return None
-
-    url = f"https://{api_host}/v7/grid-weather/{hours}"
-    params = {"location": formatted_loc, "lang": lang, "unit": unit}
+    url = f"https://{api_host}/weather/v1/hourly/{lat}/{lon}"
+    params = {"hours": hours_value, "lang": lang, "localTime": "true"}
 
     try:
         response = httpx.get(url, headers=auth_header, params=params)
 
         if response.status_code != 200:
             logger.error(
-                f"获取格点逐小时天气预报失败 - 状态码: {response.status_code}, 响应: {response.text}"
+                f"获取逐小时天气预报失败 - 状态码: {response.status_code}, 响应: {response.text}"
             )
             return None
 
         grid_hourly_data = response.json()
-        logger.info(f"成功获取坐标 {formatted_loc} 的格点逐小时天气预报数据（{hours}）")
+        logger.info(f"成功获取坐标 {lat},{lon} 的逐小时天气预报数据（{hours_value}h）")
         return grid_hourly_data
 
     except httpx.RequestError as e:
-        logger.error(f"请求格点逐小时天气预报时发生网络错误: {e}")
+        logger.error(f"请求逐小时天气预报时发生网络错误: {e}")
         return None
     except Exception as e:
-        logger.error(f"获取格点逐小时天气预报时发生未知错误: {e}")
+        logger.error(f"获取逐小时天气预报时发生未知错误: {e}")
         return None
 
 
 @mcp.tool()
 def get_air_quality_hourly(
-    location: str, hours: str = "24h", lang: str = "zh"
+    location: str, lang: str = "zh"
 ) -> Optional[Dict[str, Any]]:
     """
-    获取指定地点未来24-168小时的逐小时空气质量预报数据
+    获取指定地点未来24小时的逐小时空气质量预报数据
 
-    提供精度为1x1公里的逐小时空气质量预报，包括AQI、污染物浓度等详细信息
+    官方接口固定返回未来24小时，不支持自定义预报时长。
 
     Args:
         location: 必选，经纬度坐标（十进制，最多两位小数），格式: "纬度,经度"，如 "39.92,116.41"
                   注意顺序是纬度在前，经度在后
-        hours: 可选，预报小时数，支持 "24h"（24小时，默认）、"72h"（72小时）、"168h"（168小时）
         lang: 可选，多语言设置，默认中文 "zh"
 
     Returns:
         包含逐小时空气质量预报的 JSON 数据，如果失败返回 None
 
     Examples:
-        >>> get_air_quality_hourly("39.92,116.41", "24h")
+        >>> get_air_quality_hourly("39.92,116.41")
         {
-            "code": "200",
-            "updateTime": "2023-07-20T14:30+08:00",
-            "hourly": [
+            "metadata": {"tag": "...", "attributions": [...]},
+            "hours": [
                 {
-                    "fxTime": "2023-07-20T15:00+08:00",
-                    "aqi": "75",
-                    "level": "2",
-                    "category": "良",
-                    "primary": "pm10",
-                    "pm10": "105",
-                    "pm2p5": "55",
-                    "no2": "42",
-                    "so2": "8",
-                    "co": "0.6",
-                    "o3": "120"
+                    "forecastTime": "2023-05-17T03:00Z",
+                    "indexes": [{"code": "qaqi", "aqi": 1.4, ...}],
+                    "pollutants": [{"code": "pm2p5", "concentration": {...}}, ...]
                 },
                 ...
-            ],
-            "refer": {
-                "sources": ["QWeather"],
-                "license": ["QWeather Developers License"]
-            }
+            ]
         }
     """
     if not location or not str(location).strip():
@@ -1387,18 +1193,10 @@ def get_air_quality_hourly(
         logger.error(f"无法解析坐标参数：{loc_value}，错误：{e}")
         return None
 
-    # 验证 hours 参数
-    valid_hours = {"24h", "72h", "168h"}
-    if hours not in valid_hours:
-        logger.error(
-            f"无效的预报小时数参数: {hours}，支持的值: {', '.join(sorted(valid_hours))}"
-        )
-        return None
-
     # API端点格式: /airquality/v1/hourly/{latitude}/{longitude}
     lat, lon = formatted_loc.split(",")
     url = f"https://{api_host}/airquality/v1/hourly/{lat}/{lon}"
-    params = {"hours": hours, "lang": lang}
+    params = {"lang": lang}
 
     try:
         response = httpx.get(url, headers=auth_header, params=params)
@@ -1410,7 +1208,7 @@ def get_air_quality_hourly(
             return None
 
         air_hourly_data = response.json()
-        logger.info(f"成功获取坐标 {formatted_loc} 的空气质量小时预报数据（{hours}）")
+        logger.info(f"成功获取坐标 {formatted_loc} 的空气质量小时预报数据（24小时）")
         return air_hourly_data
 
     except httpx.RequestError as e:
@@ -1423,47 +1221,34 @@ def get_air_quality_hourly(
 
 @mcp.tool()
 def get_air_quality_daily(
-    location: str, days: str = "3d", lang: str = "zh"
+    location: str, lang: str = "zh"
 ) -> Optional[Dict[str, Any]]:
     """
-    获取指定地点未来最多15天的逐日空气质量预报数据
+    获取指定地点未来3天的逐日空气质量预报数据
 
-    提供精度为1x1公里的逐日空气质量预报，包括AQI、污染物浓度、主要污染物等信息
+    官方接口固定返回未来3天，不支持自定义预报天数。
 
     Args:
         location: 必选，经纬度坐标（十进制，最多两位小数），格式: "纬度,经度"，如 "39.92,116.41"
                   注意顺序是纬度在前，经度在后
-        days: 可选，预报天数，支持 "3d"（3天，默认）、"7d"（7天）、"15d"（15天）
         lang: 可选，多语言设置，默认中文 "zh"
 
     Returns:
         包含逐日空气质量预报的 JSON 数据，如果失败返回 None
 
     Examples:
-        >>> get_air_quality_daily("39.92,116.41", "7d")
+        >>> get_air_quality_daily("39.92,116.41")
         {
-            "code": "200",
-            "updateTime": "2023-07-20T14:30+08:00",
-            "daily": [
+            "metadata": {"tag": "...", "attributions": [...]},
+            "days": [
                 {
-                    "fxDate": "2023-07-20",
-                    "aqi": "75",
-                    "level": "2",
-                    "category": "良",
-                    "primary": "pm10",
-                    "pm10": "105",
-                    "pm2p5": "55",
-                    "no2": "42",
-                    "so2": "8",
-                    "co": "0.6",
-                    "o3": "120"
+                    "forecastStartTime": "2023-02-14T23:00Z",
+                    "forecastEndTime": "2023-02-15T23:00Z",
+                    "indexes": [{"code": "qaqi", "aqi": 1.0, ...}],
+                    "pollutants": [{"code": "pm2p5", "concentration": {...}}, ...]
                 },
                 ...
-            ],
-            "refer": {
-                "sources": ["QWeather"],
-                "license": ["QWeather Developers License"]
-            }
+            ]
         }
     """
     if not location or not str(location).strip():
@@ -1501,18 +1286,10 @@ def get_air_quality_daily(
         logger.error(f"无法解析坐标参数：{loc_value}，错误：{e}")
         return None
 
-    # 验证 days 参数
-    valid_days = {"3d", "7d", "15d"}
-    if days not in valid_days:
-        logger.error(
-            f"无效的预报天数参数: {days}，支持的值: {', '.join(sorted(valid_days))}"
-        )
-        return None
-
     # API端点格式: /airquality/v1/daily/{latitude}/{longitude}
     lat, lon = formatted_loc.split(",")
     url = f"https://{api_host}/airquality/v1/daily/{lat}/{lon}"
-    params = {"days": days, "lang": lang}
+    params = {"lang": lang}
 
     try:
         response = httpx.get(url, headers=auth_header, params=params)
@@ -1524,7 +1301,7 @@ def get_air_quality_daily(
             return None
 
         air_daily_data = response.json()
-        logger.info(f"成功获取坐标 {formatted_loc} 的空气质量每日预报数据（{days}）")
+        logger.info(f"成功获取坐标 {formatted_loc} 的空气质量每日预报数据（3天）")
         return air_daily_data
 
     except httpx.RequestError as e:
@@ -1556,8 +1333,8 @@ def get_air_quality_stations(
         >>> get_air_quality_stations("P58911")
         {
             "metadata": {
-                "tag": "airquality/v1/station",
-                "sources": ["QWeather"]
+                "tag": "...",
+                "attributions": ["https://developer.qweather.com/attribution.html"]
             },
             "pollutants": [
                 {
@@ -1583,7 +1360,8 @@ def get_air_quality_stations(
         logger.error(f"监测站ID格式可能不正确: {station_value}，期望格式: P58911")
         # 这里不返回None，因为可能有其他格式的监测站ID
 
-    # 根据官方文档，API端点格式: /airquality/v1/station/{station_id}
+    # 官方文档写作 /airquality/v1/stations/{locationId}，但线上实际为单数 station
+    # （复数路径实测返回 404），这里以线上可用端点为准。
     url = f"https://{api_host}/airquality/v1/station/{station_value}"
     params = {"lang": lang}
 
@@ -1610,64 +1388,57 @@ def get_air_quality_stations(
 
 @mcp.tool()
 def get_top_cities(
-    number: int = 10, city_type: str = "cn", lang: str = "zh"
+    number: int = 10, range_code: str = "cn", lang: str = "zh"
 ) -> Optional[Dict[str, Any]]:
     """
-    获取和风天气提供的热门城市列表
+    获取和风天气提供的热门城市列表（/geo/v2/city/top）
 
-    提供快速访问常用城市的功能，支持不同区域的热门城市查询
+    提供快速访问常用城市的功能，可按国家或地区筛选
 
     Args:
-        number: 可选，返回结果的数量，默认10，建议范围1-50
-        city_type: 可选，返回城市类型，支持：
-                   - "cn": 中国热门城市（默认）
-                   - "world": 世界热门城市
-                   - "overseas": 海外热门城市
+        number: 可选，返回结果数量，范围 1-20，默认 10
+        range_code: 可选，ISO 3166 国家/地区代码，如 "cn"、"us"；
+                    传空字符串表示不限范围
         lang: 可选，多语言设置，默认中文 "zh"
 
     Returns:
-        包含热门城市列表的 JSON 数据，如果失败返回 None
+        包含 topCityList 的 JSON 数据，如果失败返回 None
 
     Examples:
         >>> get_top_cities(10, "cn")
         {
             "code": "200",
-            "topCity": [
+            "topCityList": [
                 {
                     "id": "101010100",
                     "name": "北京",
-                    "country": "CN",
-                    "path": "北京,北京,中国",
-                    "timezone": "Asia/Shanghai",
-                    "timezoneOffset": "+08:00"
-                },
-                {
-                    "id": "101020100",
-                    "name": "上海",
-                    "country": "CN",
-                    "path": "上海,上海,中国",
-                    "timezone": "Asia/Shanghai",
-                    "timezoneOffset": "+08:00"
+                    "lat": "39.90499",
+                    "lon": "116.40529",
+                    "adm1": "北京市",
+                    "country": "中国",
+                    "tz": "Asia/Shanghai"
                 },
                 ...
             ]
         }
     """
     # 验证 number 参数
-    if not isinstance(number, int) or number < 1 or number > 100:
-        logger.error(f"无效的 number 参数: {number}，支持的范围为 1-100 的整数")
+    if not isinstance(number, int) or not 1 <= number <= 20:
+        logger.error(f"无效的 number 参数: {number}，官方范围为 1-20 的整数")
         return None
 
-    # 验证 city_type 参数
-    valid_types = {"cn", "world", "overseas"}
-    if city_type not in valid_types:
+    # 验证 range 参数（ISO 3166 两位国家/地区代码）
+    range_value = range_code.strip().lower() if isinstance(range_code, str) else ""
+    if range_value and (len(range_value) != 2 or not range_value.isalpha()):
         logger.error(
-            f"无效的 city_type 参数: {city_type}，支持的值: {', '.join(sorted(valid_types))}"
+            f"无效的 range 参数: {range_code}，应为 ISO 3166 两位国家代码，如 cn"
         )
         return None
 
     url = f"https://{api_host}/geo/v2/city/top"
-    params = {"number": str(number), "type": city_type, "lang": lang}
+    params = {"number": number, "lang": lang}
+    if range_value:
+        params["range"] = range_value
 
     try:
         response = httpx.get(url, headers=auth_header, params=params)
@@ -1679,7 +1450,9 @@ def get_top_cities(
             return None
 
         top_cities_data = response.json()
-        logger.info(f"成功获取热门城市数据，类型: {city_type}，数量: {number}")
+        logger.info(
+            f"成功获取热门城市数据，范围: {range_value or '全部'}，数量: {number}"
+        )
         return top_cities_data
 
     except httpx.RequestError as e:
@@ -1693,50 +1466,41 @@ def get_top_cities(
 @mcp.tool()
 def search_poi(
     location: str,
-    keyword: str,
     poi_type: str,
     city: Optional[str] = None,
-    radius: int = 5000,
-    page: int = 1,
+    number: int = 10,
     lang: str = "zh",
 ) -> Optional[Dict[str, Any]]:
     """
-    根据关键词搜索兴趣点(Point of Interest)
+    根据名称或位置搜索兴趣点(Point of Interest)（/geo/v2/poi/lookup）
 
     支持全球POI搜索，包括地标、建筑物、景点等多种类型的兴趣点
 
     Args:
-        location: 必选，搜索地区的经纬度坐标或LocationID，格式: "116.41,39.92" 或 "101010100"
-                  也支持传入城市名（会尝试解析为经纬度）
-        keyword: 必选，搜索关键词，如 "故宫"、"博物馆"、"景点" 等
+        location: 必选，POI 名称、LocationID 或 "经度,纬度" 坐标，
+                  如 "故宫"、"101010100"、"116.41,39.92"
         poi_type: 必选，POI类型，支持：
                   - "scenic": 景点
                   - "TSTA": 潮汐站点
-        city: 可选，限定搜索城市，支持LocationID或城市名称
-        radius: 可选，搜索半径，单位: 米，默认5000米，范围100-50000
-        page: 可选，页码，默认1
+        city: 可选，限定搜索城市，支持 LocationID 或城市名称
+        number: 可选，返回结果数量，范围 1-20，默认 10
         lang: 可选，多语言设置，默认中文 "zh"
 
     Returns:
         包含POI搜索结果的 JSON 数据，如果失败返回 None
 
     Examples:
-        >>> search_poi("北京", "博物馆", "scenic", radius=10000)
+        >>> search_poi("故宫", "scenic")
         {
             "code": "200",
             "poi": [
                 {
-                    "id": "B000A81UYB",
-                    "name": "故宫博物院",
-                    "country": "CN",
-                    "path": "北京市东城区景山前街4号",
-                    "type": "风景名胜",
-                    "typecode": "1001",
-                    "address": "北京市东城区景山前街4号",
-                    "location": "116.39,39.92",
-                    "admindistrict": "东城区",
-                    "city": "北京",
-                    "province": "北京"
+                    "id": "10101010012A",
+                    "name": "景山公园",
+                    "lat": "39.91999",
+                    "lon": "116.38999",
+                    "type": "scenic",
+                    "rank": "671"
                 },
                 ...
             ]
@@ -1747,10 +1511,6 @@ def search_poi(
         logger.error("location 参数不能为空")
         return None
 
-    if not keyword or not str(keyword).strip():
-        logger.error("keyword 参数不能为空")
-        return None
-
     # 验证POI类型
     if poi_type not in POI_TYPES:
         logger.error(
@@ -1758,31 +1518,20 @@ def search_poi(
         )
         return None
 
-    # 验证radius参数
-    if not isinstance(radius, int) or radius < 100 or radius > 50000:
-        logger.error(f"无效的 radius 参数: {radius}，支持的范围为 100-50000 米")
+    # 验证number参数
+    if not isinstance(number, int) or not 1 <= number <= 20:
+        logger.error(f"无效的 number 参数: {number}，官方范围为 1-20 的整数")
         return None
 
-    # 验证page参数
-    if not isinstance(page, int) or page < 1:
-        logger.error(f"无效的 page 参数: {page}，必须为大于0的整数")
-        return None
-
-    # 处理location参数
+    # 处理location参数：坐标统一为“经度,纬度”，名称和 LocationID 原样传递
     loc_value = str(location).strip()
 
     if "," in loc_value:
-        # 经纬度坐标处理
         try:
-            parts = [s.strip() for s in loc_value.split(",", 1)]
-            if len(parts) != 2:
-                logger.error(f"坐标格式错误: {loc_value}，期望格式: 经度,纬度")
-                return None
+            lon_str, lat_str = [s.strip() for s in loc_value.split(",", 1)]
+            lon = float(lon_str)
+            lat = float(lat_str)
 
-            lon = float(parts[0])
-            lat = float(parts[1])
-
-            # 验证经纬度范围
             if not (-180 <= lon <= 180):
                 logger.error(f"经度超出有效范围 [-180, 180]: {lon}")
                 return None
@@ -1790,51 +1539,31 @@ def search_poi(
                 logger.error(f"纬度超出有效范围 [-90, 90]: {lat}")
                 return None
 
-            # 格式化坐标
             formatted_loc = f"{lon:.2f},{lat:.2f}"
             logger.info(f"使用坐标搜索: {formatted_loc}")
 
         except ValueError:
             logger.error(f"无法解析坐标: {loc_value}")
             return None
-    elif loc_value.isdigit():
-        # LocationID处理
-        formatted_loc = loc_value
-        logger.info(f"使用LocationID搜索: {formatted_loc}")
     else:
-        # 城市名称处理
-        location_id = _get_city_location(loc_value)
-        if not location_id:
-            logger.error(f"无法获取城市 '{loc_value}' 的LocationID")
-            return None
-        formatted_loc = location_id
-        logger.info(f"城市 '{loc_value}' 解析为LocationID: {formatted_loc}")
+        formatted_loc = loc_value
 
     url = f"https://{api_host}/geo/v2/poi/lookup"
     params = {
         "location": formatted_loc,
-        "keyword": keyword.strip(),
         "type": poi_type,
-        "radius": str(radius),
-        "page": str(page),
+        "number": number,
         "lang": lang,
     }
 
     # 如果指定了城市，添加city参数
     if city and city.strip():
-        if "," in city.strip():
-            # 如果city也是坐标，需要转换为LocationID
-            city_loc = _get_city_location(city.strip())
-            if city_loc:
-                params["city"] = city_loc
-        elif city.strip().isdigit():
-            # 如果是LocationID
-            params["city"] = city.strip()
-        else:
-            # 如果是城市名，获取LocationID
-            city_location_id = _get_city_location(city.strip())
-            if city_location_id:
-                params["city"] = city_location_id
+        city_value = city.strip()
+        if "," in city_value:
+            resolved = _get_city_location(city_value)
+            if resolved:
+                city_value = resolved
+        params["city"] = city_value
 
     try:
         response = httpx.get(url, headers=auth_header, params=params)
@@ -1846,9 +1575,7 @@ def search_poi(
             return None
 
         poi_data = response.json()
-        logger.info(
-            f"成功搜索POI，关键词: '{keyword}'，类型: {poi_type}，位置: {loc_value}"
-        )
+        logger.info(f"成功搜索POI，位置: '{formatted_loc}'，类型: {poi_type}")
         return poi_data
 
     except httpx.RequestError as e:
@@ -1864,12 +1591,11 @@ def search_poi_range(
     location: str,
     poi_type: str,
     radius: int = 5,
-    city: Optional[str] = None,
-    page: int = 1,
+    number: int = 10,
     lang: str = "zh",
 ) -> Optional[Dict[str, Any]]:
     """
-    在指定坐标点周围的圆形区域内搜索POI
+    在指定坐标点周围的圆形区域内搜索POI（/geo/v2/poi/range）
 
     支持按距离排序的POI范围搜索，适合查找附近的兴趣点
 
@@ -1880,12 +1606,11 @@ def search_poi_range(
                   - "scenic": 景点
                   - "TSTA": 潮汐站点
         radius: 可选，搜索半径，单位：公里，范围1-50，默认5公里
-        city: 可选，限定搜索城市，支持LocationID或城市名称
-        page: 可选，页码，默认1
+        number: 可选，返回结果数量，范围 1-20，默认 10
         lang: 可选，多语言设置，默认中文 "zh"
 
     Returns:
-        包含POI范围搜索结果的 JSON 数据，包含距离信息，如果失败返回 None
+        包含POI范围搜索结果的 JSON 数据，如果失败返回 None
 
     Examples:
         >>> search_poi_range("116.41,39.92", "scenic", 2)
@@ -1893,18 +1618,12 @@ def search_poi_range(
             "code": "200",
             "poi": [
                 {
-                    "id": "B000A81UYB",
-                    "name": "全聚德烤鸭店",
-                    "country": "CN",
-                    "path": "北京市东城区前门大街30号",
-                    "type": "餐饮服务",
-                    "typecode": "0501",
-                    "address": "北京市东城区前门大街30号",
-                    "location": "116.39,39.92",
-                    "distance": "1200",
-                    "admindistrict": "东城区",
-                    "city": "北京",
-                    "province": "北京"
+                    "id": "10101010016A",
+                    "name": "中山公园",
+                    "lat": "39.90999985",
+                    "lon": "116.38999939",
+                    "type": "scenic",
+                    "rank": "86"
                 },
                 ...
             ]
@@ -1915,17 +1634,15 @@ def search_poi_range(
         logger.error("location 参数不能为空，需为经度,纬度坐标（如 116.41,39.92）")
         return None
 
-    if not isinstance(page, int) or page < 1:
-        logger.error(f"无效的 page 参数: {page}，必须为大于0的整数")
-        return None
-
     # 验证radius参数（范围1-50公里）
     if not isinstance(radius, int) or radius < 1 or radius > 50:
         logger.error(f"无效的 radius 参数: {radius}，支持的范围为 1-50 公里")
         return None
 
-    # 使用整数radius值
-    radius_int = radius
+    # 验证number参数
+    if not isinstance(number, int) or not 1 <= number <= 20:
+        logger.error(f"无效的 number 参数: {number}，官方范围为 1-20 的整数")
+        return None
 
     # 验证POI类型
     if poi_type not in POI_TYPES:
@@ -1973,21 +1690,10 @@ def search_poi_range(
     params = {
         "location": formatted_loc,
         "type": poi_type,
-        "radius": str(radius_int),  # 转换为整数
-        "page": str(page),
+        "radius": radius,
+        "number": number,
         "lang": lang,
     }
-
-    # 如果指定了城市，添加city参数
-    if city and city.strip():
-        if city.strip().isdigit():
-            # 如果是LocationID
-            params["city"] = city.strip()
-        else:
-            # 如果是城市名，获取LocationID
-            city_location_id = _get_city_location(city.strip())
-            if city_location_id:
-                params["city"] = city_location_id
 
     try:
         response = httpx.get(url, headers=auth_header, params=params)
@@ -2000,7 +1706,7 @@ def search_poi_range(
 
         poi_range_data = response.json()
         logger.info(
-            f"成功搜索POI范围，中心点: {formatted_loc}，类型: {poi_type}，半径: {radius_int}公里"
+            f"成功搜索POI范围，中心点: {formatted_loc}，类型: {poi_type}，半径: {radius}公里"
         )
         return poi_range_data
 
