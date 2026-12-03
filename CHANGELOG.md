@@ -5,7 +5,14 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 并且本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [2.0.0] - 2026-12-03
+
+### 重大变更
+- ⚠️ 天气、预警与格点接口从 v7 迁移到 v1，旧版接口将在 2027 年停服
+- ⚠️ 每日预报上限调整为 10 天，逐小时预报上限调整为 240 小时
+- ⚠️ 移除天气/格点工具的 `unit` 参数（v1 接口不再支持）
+- ⚠️ 空气质量小时/每日预报固定为 24 小时 / 3 天，移除 `hours`/`days` 参数
+- ⚠️ GeoAPI 热门城市改 `range` + `number(1-20)`；POI 搜索/范围搜索改用官方参数
 
 ### 功能改进
 - 🔧 天气预警迁移至 `/weatheralert/v1/current/{latitude}/{longitude}`
